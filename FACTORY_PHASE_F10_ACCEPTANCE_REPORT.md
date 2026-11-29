@@ -196,3 +196,96 @@ detail naming each piece). No existing assertion was changed.
 **12/12 pass**, F13.6 mobile included. Lint clean; build succeeds.
 The CI-side confirmation is the next main CI run on the owner's
 push — this addendum records the local evidence only.
+
+---
+
+## Addendum — CI #195: the runner has no Gradle at all; the suites now provision the toolchain (round 2, 2026-11-28)
+
+**Evidence.** CI run #195 (commit `8dedd0b`) confirmed the Phase 31
+fix from the same push — and showed all four remaining failures in
+the mobile gate: on the GitHub ubuntu runner, discovery still found
+NOTHING (`missing: kotlin-compiler-embeddable jar; kotlin-stdlib
+jar; junit jar; hamcrest-core jar`), even after round 1 broadened
+the roots and searched `lib` + `lib/plugins`. Conclusion: the
+runner has no discoverable Gradle distribution containing those
+jars. Broadening the search further was the wrong direction; the
+four failures were this suite's e2e gate test, the discovery test
+(whose round-1 precondition — "the host toolchain must be
+complete" — was itself unsatisfiable there), the broken-variant
+test (its compile-failure assertion needs a working compiler), and
+F13.6, which drives the same gate through the unified pipeline.
+
+**Fix** (test-side only — `server/android/mobileProjectGate.ts` is
+untouched; the gate, its discovery, and its refusal-by-name
+behaviour are exactly as round 1 left them): following the Phase 60
+precedent, the suites now produce what they need.
+
+- New shared helper `ensureKotlinToolchain()` in
+  `tests/factory_fixture_kit.ts`. It first runs the gate's own
+  discovery; if all four Gradle pieces are present, the host
+  toolchain is returned untouched and nothing is downloaded (the
+  normal local path is unchanged). If any piece is missing, it
+  downloads the pinned jars from Maven Central with curl into a
+  distribution-style cache home under the OS temp dir (never into
+  the repo), points the existing `F10_GRADLE_SEARCH_ROOTS` seam at
+  that home, and re-runs discovery through the gate's own code.
+  Downloads are idempotent (a verified cache jar is reused) and
+  published by atomic rename; every jar must be non-empty and its
+  bytes must contain the zip entry names proving it is the claimed
+  artifact (for the compiler jar: `META-INF/MANIFEST.MF` and the
+  `K2JVMCompiler` class entry). A failed download or verification
+  throws a plain error naming the jar and URL — and the gate still
+  refuses by name. No skip, no mock, no fake compile.
+- The pinned set is the four discovery pieces
+  (kotlin-compiler-embeddable 1.9.22, kotlin-stdlib 1.9.22,
+  junit 4.13.2, hamcrest-core 1.3) PLUS the two companions a
+  Gradle distribution ships beside the compiler and the gate
+  already places on the compiler classpath when discovered:
+  trove4j 1.0.20200330 and annotations 13.0. Both additions are
+  forced by local evidence, reproduced 2026-11-28: the Maven
+  embeddable jar contains zero `gnu/trove` entries and
+  K2JVMCompiler dies at startup with `NoClassDefFoundError:
+  gnu/trove/THashMap`; and without the annotations jar, IR codegen
+  crashes with `NoClassDefFoundError:
+  org/jetbrains/annotations/NotNull`
+  (AnnotationCodegen.generateNullabilityAnnotationForCallable) on
+  the first source declaring a callable with parameters — a
+  hello-world probe does not catch that; the generated project's
+  data classes do.
+- Wiring: the F10 e2e and broken-variant tests call
+  `ensureKotlinToolchain()` before the gate; the F13 suite's mobile
+  leg (F13.6) calls `kit.ensureKotlinToolchain()` before
+  `deliverFromDescription`. The discovery test now sources its
+  fixture jars from `ensureKotlinToolchain()` (host or provisioned)
+  instead of assuming a host Gradle; its two verdicts are unchanged
+  (CI-layout found-and-compiles; empty roots refused by name), and
+  no existing assertion in either suite was changed.
+
+**Local verification (2026-11-28)** — the runner was simulated
+with `SQUADFORGE_FORCE_PROVISIONED_TOOLCHAIN=1`, a documented seam
+in the helper that skips the host-discovery shortcut so the
+provisioning path is exercised on a host that HAS Gradle:
+
+- F10, forced, cache deleted first: **4/4 pass**. All six jars
+  downloaded fresh — kotlin-compiler-embeddable-1.9.22.jar
+  60,150,247 B; kotlin-stdlib-1.9.22.jar 1,718,956 B;
+  trove4j-1.0.20200330.jar 572,985 B; annotations-13.0.jar
+  17,536 B; junit-4.13.2.jar 384,581 B; hamcrest-core-1.3.jar
+  45,024 B — and the gate compiled and ran the generated app's
+  JVM tests on the provisioned jars alone.
+- F13, forced (warm cache — reuse without re-download, proving
+  idempotency): **12/12 pass**, F13.6 mobile included.
+- F10, normal mode (host toolchain): **4/4 pass**, zero downloads.
+- F13, normal mode: **12/12 pass**, zero downloads.
+- Lint (`tsc --noEmit`) clean; production build succeeds.
+
+**Remaining risk, stated plainly.** The forced local runs prove
+the provisioning path end-to-end against real Maven Central from
+this VM. The GitHub runner differs in network path (direct egress,
+no proxy) and temp-dir location; curl is present on the runner
+image and Maven Central is a public host, so the same downloads
+are expected to work — but the definitive confirmation is the next
+main CI run on the owner's push. If Maven Central were unreachable
+from a future runner, the helper's error names the jar and URL and
+the gate refuses by name: the failure would be loud, never a
+silent pass.

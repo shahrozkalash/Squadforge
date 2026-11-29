@@ -51,6 +51,7 @@ import {
 import { IosProjectGenerator } from '../server/ios/iosProjectGenerator.js';
 import { MobileWorkflow } from '../server/android/mobileWorkflow.js';
 import { discoverKotlinToolchain, verifyAndroidProject } from '../server/android/mobileProjectGate.js';
+import { ensureKotlinToolchain } from './factory_fixture_kit.js';
 
 const DESCRIPTION =
   'Build an Android app in Kotlin for cutting and arranging short videos on a multitrack timeline, ' +
@@ -290,6 +291,12 @@ async function runAndroidSwarmBuild(t: any): Promise<{ buildId: string; userId: 
 // ---------------------------------------------------------------------------
 
 test('Factory F10: an Android app description flows team -> swarm -> contract -> mobile gate to a verified delivery', { timeout: 600_000 }, async (t) => {
+  // The mobile gate needs a complete Kotlin toolchain. On a host
+  // with a discoverable Gradle distribution this is a no-op; on a
+  // host without one (the CI runner — CI #195) the suite provisions
+  // the pinned jars itself (round 2, factory_fixture_kit).
+  ensureKotlinToolchain();
+
   // Step 1 — team resolution from F5 data.
   const plan = MobileWorkflow.plan(DESCRIPTION);
   assert.equal(plan.category, 'android_application');
@@ -378,6 +385,16 @@ test('Factory F10: an Android app description flows team -> swarm -> contract ->
 // because it required all four jars in a single `lib` directory and
 // never looked in `lib/plugins`, SDKMAN versioned candidates, a
 // PATH-resolved gradle, or the system package layouts).
+//
+// Round 2 (CI #195): the broadened search STILL found nothing on
+// the runner — there is no discoverable Gradle distribution there
+// at all. So the jars this test rearranges now come from
+// ensureKotlinToolchain(): the host's discovered toolchain when one
+// exists, the suite-provisioned pinned Maven jars when it does
+// not. The round-1 precondition ("the host toolchain must be
+// complete") was itself the CI failure; the two verdicts below are
+// unchanged — a synthetic CI layout is found and compiles, and an
+// empty root set is refused by name.
 // ---------------------------------------------------------------------------
 
 test('Factory F10: Kotlin toolchain discovery finds a CI-layout Gradle home and refuses a genuinely absent one', { timeout: 600_000 }, async () => {
@@ -388,12 +405,13 @@ test('Factory F10: Kotlin toolchain discovery finds a CI-layout Gradle home and 
     'hamcrest-core jar (Gradle distribution lib)'
   ];
 
-  // The host's own discovered toolchain supplies the real jars this
-  // test rearranges into a synthetic layout (the suite above already
-  // requires a working host toolchain — nothing is fabricated here).
-  const host = discoverKotlinToolchain();
+  // Real jars, from whichever source this host has: the discovered
+  // host toolchain, or the provisioned Maven toolchain on a host
+  // with no discoverable Gradle (the CI runner). Nothing here is
+  // fabricated — the gate below compiles with these jars for real.
+  const host = ensureKotlinToolchain();
   for (const piece of GRADLE_PIECES) {
-    assert.ok(!host.missing.includes(piece), 'host toolchain must be complete for this test, missing: ' + piece);
+    assert.ok(!host.missing.includes(piece), 'ensured toolchain must be complete for this test, missing: ' + piece);
   }
 
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'squadforge_f10_gradle_layout_'));
@@ -464,6 +482,10 @@ test('Factory F10: Kotlin toolchain discovery finds a CI-layout Gradle home and 
 // ---------------------------------------------------------------------------
 
 test('Factory F10: a broken Android variant fails the mobile gate', { timeout: 600_000 }, async () => {
+  // Variant 2's verdict is a real compile failure, which needs a
+  // real toolchain — host-discovered or suite-provisioned (round 2).
+  ensureKotlinToolchain();
+
   // Variant 1: the manifest package no longer agrees with the Gradle config.
   const manifestBroken: Record<string, string> = { ...GENERATED };
   manifestBroken['app/src/main/AndroidManifest.xml'] = manifestBroken['app/src/main/AndroidManifest.xml']

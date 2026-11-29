@@ -53,6 +53,8 @@ import {
   updatePhotoDevelop
 } from '../server/imageEditor/photoProject.js';
 import { generateVideoEditorProject, getVideoEditorConfig } from '../server/android/videoEditorGenerator.js';
+import { discoverKotlinToolchain } from '../server/android/mobileProjectGate.js';
+import type { KotlinToolchain } from '../server/android/mobileProjectGate.js';
 import { DesktopProjectGenerator } from '../server/desktop/desktopProjectGenerator.js';
 import type { WebAppContract } from '../server/application/webRuntimeProbe.js';
 import type { AiAppContract, AiStubProvider } from '../server/application/aiAppGate.js';
@@ -2364,3 +2366,217 @@ export const aiFixture: FactoryCategoryFixture = {
   plannerActions: AI_PLANNER_ACTIONS,
   contentFor: aiContentFor
 };
+
+// ---------------------------------------------------------------------------
+// Kotlin toolchain provisioning (Factory F10 round 2)
+// ---------------------------------------------------------------------------
+//
+// The F10 mobile gate (server/android/mobileProjectGate.ts) compiles
+// the generated Android project's JVM-pure sources with the
+// embeddable Kotlin compiler from an installed Gradle distribution,
+// discovered on the host. Round 1 broadened that discovery across
+// every standard layout — and CI #195 proved the broadening was not
+// enough: on the GitHub ubuntu runner there is NO discoverable
+// Gradle distribution holding the four pieces (the runner installs
+// Gradle, when at all, in layouts without the embeddable compiler /
+// junit / hamcrest jars in a searchable lib tree), so discovery
+// found nothing and every mobile-gate test failed with "missing:
+// kotlin-compiler-embeddable jar; kotlin-stdlib jar; junit jar;
+// hamcrest-core jar".
+//
+// Round 2 follows the Phase 60 precedent — the suite produces what
+// it needs instead of assuming the host has it:
+//
+//   ensureKotlinToolchain() first runs the gate's own discovery.
+//   If the four Gradle pieces are all present, the host toolchain
+//   is returned untouched and nothing is downloaded — the normal
+//   local path is byte-for-byte the round-1 behaviour.
+//
+//   If any piece is missing, the pinned jars are downloaded from
+//   Maven Central (curl; this VM's egress drops python urllib
+//   mid-file, and CI runners have normal network) into a cache
+//   under the OS temp dir — NEVER into the repo — laid out as a
+//   distribution-style home (<cache>/lib/*.jar), and the gate's
+//   existing F10_GRADLE_SEARCH_ROOTS seam is pointed at that home
+//   so discovery, and therefore the gate, uses the provisioned
+//   jars. Downloads are idempotent: a cache jar that still passes
+//   verification is reused without re-downloading.
+//
+//   Verification before trust: every jar must be non-empty, and
+//   its bytes must contain the zip entry names that prove it is
+//   the artifact it claims to be (the compiler jar must carry
+//   META-INF/MANIFEST.MF and the K2JVMCompiler class entry — the
+//   zip central directory keeps entry names in plaintext, so a
+//   buffer scan is the `unzip -l` equivalent). If a download fails
+//   or verification fails, the helper throws a plain error naming
+//   the jar and the URL — and the gate still refuses by name,
+//   exactly as before. Nothing is mocked, skipped or faked.
+//
+// The pinned set is the four pieces discovery requires —
+// kotlin-compiler-embeddable 1.9.22, kotlin-stdlib 1.9.22,
+// junit 4.13.2, hamcrest-core 1.3 — PLUS the two companions the
+// Gradle distribution ships beside the compiler and the gate
+// already puts on the compiler classpath when discovered:
+// trove4j 1.0.20200330 and annotations 13.0. Both are evidence,
+// not scope creep (reproduced locally 2026-11-28):
+//   - The Maven kotlin-compiler-embeddable jar does NOT bundle
+//     trove (verified: zero gnu/trove entries in the jar), and
+//     K2JVMCompiler dies at startup with
+//     `java.lang.NoClassDefFoundError: gnu/trove/THashMap`.
+//   - Without the annotations jar the compiler starts and the
+//     frontend runs, but IR codegen crashes with
+//     `NoClassDefFoundError: org/jetbrains/annotations/NotNull`
+//     (AnnotationCodegen.generateNullabilityAnnotationForCallable)
+//     on the first compiled source declaring a callable with
+//     parameters — a hello-world probe does NOT catch this; the
+//     generated project's data classes do.
+// The provisioned layout simply gives discovery the same lib tree
+// contents a Gradle distribution would have given it.
+//
+// Verification seam: SQUADFORGE_FORCE_PROVISIONED_TOOLCHAIN=1
+// makes ensureKotlinToolchain() skip the host-discovery shortcut
+// and always take the provisioning path, so a run on a host WITH
+// a Gradle distribution can prove the suites pass end-to-end on
+// provisioned jars alone (the runner simulation). It changes
+// nothing else: the gate, its discovery order within the pointed
+// root, and its refusal behaviour are untouched.
+
+const KOTLIN_TOOLCHAIN_PINS: Array<{ file: string; url: string; entries: string[] }> = [
+  {
+    file: 'kotlin-compiler-embeddable-1.9.22.jar',
+    url: 'https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-compiler-embeddable/1.9.22/kotlin-compiler-embeddable-1.9.22.jar',
+    entries: ['META-INF/MANIFEST.MF', 'org/jetbrains/kotlin/cli/jvm/K2JVMCompiler.class']
+  },
+  {
+    file: 'kotlin-stdlib-1.9.22.jar',
+    url: 'https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/1.9.22/kotlin-stdlib-1.9.22.jar',
+    entries: ['kotlin/Unit.class']
+  },
+  {
+    file: 'trove4j-1.0.20200330.jar',
+    url: 'https://repo1.maven.org/maven2/org/jetbrains/intellij/deps/trove4j/1.0.20200330/trove4j-1.0.20200330.jar',
+    entries: ['gnu/trove/THashMap.class']
+  },
+  {
+    file: 'annotations-13.0.jar',
+    url: 'https://repo1.maven.org/maven2/org/jetbrains/annotations/13.0/annotations-13.0.jar',
+    entries: ['org/jetbrains/annotations/NotNull.class']
+  },
+  {
+    file: 'junit-4.13.2.jar',
+    url: 'https://repo1.maven.org/maven2/junit/junit/4.13.2/junit-4.13.2.jar',
+    entries: ['org/junit/runner/JUnitCore.class']
+  },
+  {
+    file: 'hamcrest-core-1.3.jar',
+    url: 'https://repo1.maven.org/maven2/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar',
+    entries: ['org/hamcrest/CoreMatchers.class']
+  }
+];
+
+/** The four `missing` strings discovery reports for the Gradle pieces. */
+const GRADLE_TOOLCHAIN_PIECES = [
+  'kotlin-compiler-embeddable jar (Gradle distribution lib)',
+  'kotlin-stdlib jar (Gradle distribution lib)',
+  'junit jar (Gradle distribution lib)',
+  'hamcrest-core jar (Gradle distribution lib)'
+];
+
+function gradlePiecesMissing(toolchain: KotlinToolchain): string[] {
+  return GRADLE_TOOLCHAIN_PIECES.filter(p => toolchain.missing.includes(p));
+}
+
+/**
+ * A jar is trustworthy when it exists, is non-empty, and its bytes
+ * contain every expected zip entry name (entry names sit in
+ * plaintext in the zip local headers and central directory, so a
+ * latin1 buffer scan is the `unzip -l` equivalent — no external
+ * tool needed, identical verdict on every host).
+ */
+function jarLooksValid(filePath: string, entries: string[]): boolean {
+  try {
+    const buf = fs.readFileSync(filePath);
+    if (buf.length === 0) return false;
+    const text = buf.toString('latin1');
+    return entries.every(e => text.includes(e));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Downloads (or reuses) the pinned jars into a distribution-style
+ * cache home under the OS temp dir and returns that home. Throws a
+ * plain, named error on any download or verification failure.
+ */
+function provisionKotlinToolchainHome(): string {
+  const home = path.join(os.tmpdir(), 'squadforge-kotlin-toolchain', 'kotlin-1.9.22');
+  const lib = path.join(home, 'lib');
+  fs.mkdirSync(lib, { recursive: true });
+  for (const pin of KOTLIN_TOOLCHAIN_PINS) {
+    const dest = path.join(lib, pin.file);
+    if (jarLooksValid(dest, pin.entries)) continue; // verified cache hit — no re-download
+    const staging = dest + '.download-' + process.pid;
+    try {
+      execFileSync(
+        'curl',
+        ['-fSL', '--retry', '3', '--connect-timeout', '30', '-o', staging, pin.url],
+        { stdio: ['ignore', 'ignore', 'pipe'], timeout: 600_000 }
+      );
+    } catch (err: any) {
+      try { fs.rmSync(staging, { force: true }); } catch { /* staging cleanup is best-effort */ }
+      const stderr = err?.stderr ? String(err.stderr).trim().split('\n').slice(-2).join(' ') : '';
+      throw new Error(
+        'ensureKotlinToolchain: download failed for ' + pin.file + ' from ' + pin.url +
+        (stderr ? ' — curl: ' + stderr : ' — ' + (err?.message || String(err)))
+      );
+    }
+    fs.renameSync(staging, dest); // atomic publish; a racing suite process writes identical bytes
+    if (!jarLooksValid(dest, pin.entries)) {
+      throw new Error(
+        'ensureKotlinToolchain: downloaded ' + pin.file + ' from ' + pin.url +
+        ' failed verification (empty, or its jar entries do not include ' + pin.entries.join(' + ') +
+        ') — refusing to use it'
+      );
+    }
+    console.error('[toolchain] provisioned ' + pin.file + ' (' + fs.statSync(dest).size + ' bytes) from Maven Central');
+  }
+  return home;
+}
+
+/**
+ * Guarantees that the mobile gate's discovery will find a complete
+ * Kotlin toolchain in this process:
+ *
+ *  - Host path (unchanged round-1 behaviour): discovery already
+ *    finds all four Gradle pieces → that toolchain is returned
+ *    untouched and F10_GRADLE_SEARCH_ROOTS is not modified.
+ *  - Provisioned path: the pinned Maven jars are downloaded into
+ *    the temp-dir cache (idempotently), F10_GRADLE_SEARCH_ROOTS is
+ *    pointed at the provisioned home, and discovery is re-run
+ *    through the gate's own code — the returned toolchain is
+ *    whatever discovery then reports, and if a Gradle piece is
+ *    STILL missing the helper throws naming it, so the failure is
+ *    plain rather than a downstream surprise.
+ *
+ * SQUADFORGE_FORCE_PROVISIONED_TOOLCHAIN=1 skips the host path so
+ * the provisioned path can be proven on a host that has Gradle.
+ */
+export function ensureKotlinToolchain(): KotlinToolchain {
+  const forceProvisioned = process.env.SQUADFORGE_FORCE_PROVISIONED_TOOLCHAIN === '1';
+  if (!forceProvisioned) {
+    const host = discoverKotlinToolchain();
+    if (gradlePiecesMissing(host).length === 0) return host;
+  }
+  const home = provisionKotlinToolchainHome();
+  process.env.F10_GRADLE_SEARCH_ROOTS = home;
+  const provisioned = discoverKotlinToolchain();
+  const stillMissing = gradlePiecesMissing(provisioned);
+  if (stillMissing.length > 0) {
+    throw new Error(
+      'ensureKotlinToolchain: the provisioned toolchain at ' + home +
+      ' is still incomplete — discovery reports missing: ' + stillMissing.join('; ')
+    );
+  }
+  return provisioned;
+}

@@ -164,6 +164,11 @@ test('F13.5 web/API: a described REST API is delivered through the single pipeli
 });
 
 test('F13.6 mobile: a described Android app is delivered through the single pipeline', { timeout: 900_000 }, async t => {
+  // The pipeline's mobile gate needs a complete Kotlin toolchain:
+  // host-discovered when one exists, suite-provisioned when it does
+  // not (the CI runner has no discoverable Gradle — CI #195; see
+  // ensureKotlinToolchain in the fixture kit).
+  kit.ensureKotlinToolchain();
   kit.installFactoryStub(t, kit.mobileFixture.plannerActions, kit.mobileFixture.contentFor);
   const record = await deliverFromDescription(kit.MOBILE_DESCRIPTION, {
     approvalResponder: approveAll,
