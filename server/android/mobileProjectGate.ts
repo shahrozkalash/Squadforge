@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { AndroidProjectGenerator } from './androidProjectGenerator.js';
 import { IosProjectValidator } from '../ios/iosProjectValidator.js';
 import { IosBuildPipeline } from '../ios/iosBuildPipeline.js';
@@ -86,6 +86,8 @@ export function normalizeMobileFiles(input: MobileProjectFileInput): Map<string,
 
 export interface KotlinToolchain {
   javaBin: string;
+  /** Major version of the selected JDK (8 for a 1.8.x JDK), when probed. */
+  javaMajor?: number;
   gradleLibDir: string;
   kotlinCompilerJar: string;
   kotlinStdlibJar: string;
@@ -108,6 +110,84 @@ function firstExisting(paths: string[]): string | undefined {
     } catch { /* keep looking */ }
   }
   return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// JDK selection
+// ---------------------------------------------------------------------------
+
+/**
+ * The Kotlin compiler this gate runs (the 1.9.22 embeddable jar) parses
+ * the host JDK's own version string at startup with its bundled
+ * IntelliJ JavaVersion parser — and that parser throws
+ * `java.lang.IllegalArgumentException: 25.0.5.1` on a JDK 25 version
+ * string, killing the compiler inside KotlinCoreEnvironment setup
+ * (via CoreJrtFileSystem) before a single source is compiled: no
+ * `error:` lines, just an uncaught stack trace. Proven locally
+ * 2026-11-29 with the gate's exact invocation: Temurin 25.0.5.1
+ * crashes with that headline; Temurin 17.0.21.1 and 21.0.13.1 compile
+ * the generated project cleanly. This is not theoretical on CI:
+ * `ubuntu-latest` moved to the Ubuntu 26.04 runner image in Nov 2026,
+ * whose default JDK is 25 (JAVA_HOME points at it) — CI #196 was the
+ * first run where the provisioned compiler actually executed there.
+ *
+ * Discovery therefore PROBES each candidate JDK's version and picks
+ * the first one inside the compiler's proven range (8–21), instead of
+ * trusting JAVA_HOME blindly. Candidates, in order: JAVA_HOME, the
+ * per-version JAVA_HOME_<v>_X64 variables runner images publish for
+ * every installed JDK, this workspace's ~/tools/jdk-17, versioned
+ * installs under /usr/lib/jvm, and finally `java` from PATH. When no
+ * in-range JDK exists, the historical pick is kept (JAVA_HOME, then
+ * ~/tools/jdk-17, then PATH `java`) so behaviour on unknown hosts is
+ * unchanged — and a compile failure there now surfaces the compiler's
+ * real exception headline in the gate detail (see runKotlinGate).
+ */
+const KOTLIN_COMPILER_MIN_JDK = 8;
+const KOTLIN_COMPILER_MAX_JDK = 21;
+
+/** Major version of a java binary (1.8.x reports as 8), or undefined. */
+function probeJavaMajor(javaBin: string): number | undefined {
+  try {
+    const r = spawnSync(javaBin, ['-version'], { encoding: 'utf-8', timeout: 15_000 });
+    const text = String(r.stderr || '') + String(r.stdout || '');
+    const m = text.match(/version "(\d+)(?:\.(\d+))?/);
+    if (!m) return undefined;
+    const major = Number(m[1]);
+    return major === 1 ? Number(m[2] || 0) : major;
+  } catch {
+    return undefined;
+  }
+}
+
+function pickJavaBin(): { javaBin: string; javaMajor?: number } {
+  const candidates: string[] = [];
+  const add = (p: string | undefined): void => {
+    if (p && !candidates.includes(p)) candidates.push(p);
+  };
+  if (process.env.JAVA_HOME) add(path.join(process.env.JAVA_HOME, 'bin', 'java'));
+  for (const v of [21, 17, 11, 8]) {
+    const home = process.env['JAVA_HOME_' + v + '_X64'];
+    if (home) add(path.join(home, 'bin', 'java'));
+  }
+  add(path.join(os.homedir(), 'tools', 'jdk-17', 'bin', 'java'));
+  try {
+    for (const n of fs.readdirSync('/usr/lib/jvm').sort().reverse()) {
+      add(path.join('/usr/lib/jvm', n, 'bin', 'java'));
+    }
+  } catch { /* no /usr/lib/jvm on this host */ }
+  add('java');
+  for (const candidate of candidates) {
+    if (candidate !== 'java' && !fs.existsSync(candidate)) continue;
+    const major = probeJavaMajor(candidate);
+    if (major !== undefined && major >= KOTLIN_COMPILER_MIN_JDK && major <= KOTLIN_COMPILER_MAX_JDK) {
+      return { javaBin: candidate, javaMajor: major };
+    }
+  }
+  const fallback = firstExisting([
+    process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'java') : '',
+    path.join(os.homedir(), 'tools', 'jdk-17', 'bin', 'java')
+  ]) || 'java';
+  return { javaBin: fallback, javaMajor: probeJavaMajor(fallback) };
 }
 
 /** Highest-versioned jar in a directory whose name matches a pattern. */
@@ -241,8 +321,9 @@ function findOrgJsonJar(): string | undefined {
 
 /**
  * Locates the Kotlin/JVM toolchain from the installations this host
- * (and a standard CI runner) actually has: a JDK, a Gradle
- * distribution's lib + lib/plugins trees (embeddable Kotlin
+ * (and a standard CI runner) actually has: a JDK (version-probed and
+ * selected inside the pinned compiler's proven range — see
+ * pickJavaBin), a Gradle distribution's lib + lib/plugins trees (embeddable Kotlin
  * compiler, stdlib, JUnit, hamcrest — see gradleLibDirs for the
  * layouts searched), and the Android SDK platform jar. Nothing is
  * downloaded and nothing is assumed: every piece is reported, and
@@ -251,10 +332,7 @@ function findOrgJsonJar(): string | undefined {
 export function discoverKotlinToolchain(): KotlinToolchain {
   const missing: string[] = [];
 
-  const javaBin = firstExisting([
-    process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'java') : '',
-    path.join(os.homedir(), 'tools', 'jdk-17', 'bin', 'java')
-  ]) || 'java';
+  const { javaBin, javaMajor } = pickJavaBin();
 
   let gradleLibDir = '';
   let kotlinCompilerJar: string | undefined;
@@ -309,6 +387,7 @@ export function discoverKotlinToolchain(): KotlinToolchain {
 
   return {
     javaBin,
+    javaMajor,
     gradleLibDir,
     kotlinCompilerJar: kotlinCompilerJar || '',
     kotlinStdlibJar: kotlinStdlibJar || '',
@@ -655,8 +734,25 @@ async function runKotlinGate(files: Map<string, string>): Promise<KotlinGateResu
     base.compileOk = compile.exitCode === 0 && compileErrors.length === 0;
     base.compileErrors = compileErrors;
     if (!base.compileOk) {
-      base.detail = 'Kotlin compilation failed with ' + compileErrors.length + ' error(s): ' +
-        (compileErrors[0] || compile.output.slice(-400));
+      // A genuine source error reports `error:` lines, and the first
+      // one names the file. A compiler CRASH (an uncaught exception —
+      // e.g. the JDK-version parse failure documented at pickJavaBin)
+      // produces NO `error:` lines at all; the old fallback kept only
+      // the last 400 chars of output, which for a stack trace is the
+      // useless bottom frames (CI #196: "0 error(s)" followed by
+      // doMainNoExit frames and no cause). Surface the crash's
+      // headline line — the first exception/error line in the output —
+      // plus the exit code, so the failure names its real cause.
+      let reason = compileErrors[0];
+      if (!reason) {
+        const headline = compile.output
+          .split('\n')
+          .map(l => l.trim())
+          .find(l => /^(exception|error):/i.test(l) || /^\S*(Exception|Error)(:|\s)/.test(l));
+        reason = headline || compile.output.slice(-400);
+      }
+      base.detail = 'Kotlin compilation failed (exit code ' + compile.exitCode + ') with ' +
+        compileErrors.length + ' error(s): ' + reason;
       return base;
     }
 

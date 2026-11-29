@@ -289,3 +289,97 @@ main CI run on the owner's push. If Maven Central were unreachable
 from a future runner, the helper's error names the jar and URL and
 the gate refuses by name: the failure would be loud, never a
 silent pass.
+
+---
+
+## Addendum — CI fix round 3 (2026-11-29, CI #196)
+
+**What CI #196 showed.** Round 2's provisioning worked on the
+runner: the six pinned jars downloaded and verified, and the
+"toolchain unavailable" failure is dead. In its place, four
+failures, all one root cause: F10's e2e gate reported
+`Kotlin compilation failed with 0 error(s):` followed only by
+stack frames (`CLITool$Companion.doMainNoExit` …
+`K2JVMCompiler.main`); the discovery test's embedded gate run
+failed the same way; the broken-variant test got an empty error
+list (a crashed compiler reports no per-file errors); F13.6's
+mobile delivery recorded `failed` downstream of the gate.
+
+**Root cause, proven.** `ubuntu-latest` moved to the Ubuntu
+26.04 runner image during Oct–Nov 2026, and that image's default
+JDK is **25** — `JAVA_HOME` points at Temurin 25 and `ci.yml`
+declares no `setup-java` step, so the gate's discovery took
+`$JAVA_HOME/bin/java` = JDK 25. (The 24.04 image's default was
+17, which is why the identical code passed locally and why
+#194/#195 never reached this: with no jars discoverable, the
+compiler never ran at all.) The pinned Kotlin 1.9.22 compiler
+parses the host JDK's version string at startup with its bundled
+IntelliJ `JavaVersion.parse`, which throws on a JDK 25 version
+string. Reproduced locally 2026-11-29 with the gate's exact
+invocation on the generated project, full output captured:
+
+- Temurin 25.0.5.1: exit code 2, zero `error:` lines, headline
+  `exception: java.lang.IllegalArgumentException: 25.0.5.1`
+  at `org.jetbrains.kotlin.com.intellij.util.lang.JavaVersion.parse(JavaVersion.java:305)`,
+  via `CoreJrtFileSystem` / `CliJavaModuleFinder` /
+  `KotlinCoreEnvironment` — and the trace's bottom frames are
+  exactly the `doMainNoExit` / `K2JVMCompiler.main` frames CI
+  #196 showed.
+- Temurin 17.0.21.1 and Temurin 21.0.13.1: exit code 0, clean
+  compile of the same sources with the same provisioned jars.
+
+**The fix (gate-side only; no test changed, no assertion
+weakened).** Both changes are in
+`server/android/mobileProjectGate.ts`:
+
+- **JDK selection by probing.** `discoverKotlinToolchain()` no
+  longer trusts `JAVA_HOME` blindly. `pickJavaBin()` probes each
+  candidate JDK with `java -version` and picks the first inside
+  the pinned compiler's proven range (8–21). Candidate order:
+  `JAVA_HOME`, the per-version `JAVA_HOME_<v>_X64` variables
+  runner images publish for every installed JDK (21, 17, 11, 8),
+  `~/tools/jdk-17`, versioned installs under `/usr/lib/jvm`, then
+  PATH `java`. The selected major is reported as
+  `KotlinToolchain.javaMajor`. If no in-range JDK exists, the
+  historical pick is kept unchanged, so behaviour on unknown
+  hosts degrades to the pre-fix behaviour — never to a fake pass.
+- **Crash headlines in the gate error.** When compilation fails
+  with no parsed `error:` lines, the gate detail now leads with
+  the compiler's first exception/error headline line and the
+  exit code, instead of only the last 400 characters of output
+  (for a stack trace, the useless bottom frames). Proven through
+  the real gate with JDK selection forced onto its fallback
+  (JDK 25 only): the detail now reads `Kotlin compilation failed
+  (exit code 2) with 0 error(s): exception:
+  java.lang.IllegalArgumentException: 25.0.5.1`. Refusal
+  semantics are identical: a gate that cannot compile still
+  refuses by name, and genuine source errors still surface as
+  per-file `error:` lines (the broken-variant test's pin).
+
+**Local verification (2026-11-29)** — the runner was simulated
+by pointing `JAVA_HOME` at a downloaded Temurin 25.0.5.1 (the
+26.04 image's default) so discovery had to skip it and select
+an in-range JDK, with provisioning forced as in round 2:
+
+- F10, forced, `JAVA_HOME`=JDK 25: **4/4 pass** — e2e gate,
+  discovery test, broken variant (broken file named again), iOS.
+- F13, forced, `JAVA_HOME`=JDK 25: **12/12 pass**, F13.6 mobile
+  delivered. (The F13 runs set the documented
+  `DOTNET_ROOT`/`PATH` for the suite's desktop leg; a first run
+  without them failed that unrelated leg on this VM.)
+- F10, normal mode (host toolchain, JDK 17): **4/4 pass**.
+- F13, normal mode: **12/12 pass**.
+- Lint (`tsc --noEmit`) clean; production build succeeds.
+
+**Remaining risk, stated plainly.** The local runs prove the
+gate now selects a compatible JDK when one exists anywhere in
+the standard candidate set, and both runner images (24.04 and
+26.04) install JDK 17 and 21 beside the default, published via
+`JAVA_HOME_17_X64` / `JAVA_HOME_21_X64`. The definitive
+confirmation remains the next main CI run on the owner's push.
+Belt-and-braces available to the owner, not required by this
+fix: a `setup-java` step pinning JDK 17 in `ci.yml` (workflow
+files cannot be pushed by the GitHub App; they go through the
+web UI). If a future runner ever ships ONLY an out-of-range
+JDK, the gate will fail — but with the compiler's real
+exception named in the failure, not bare stack frames.
